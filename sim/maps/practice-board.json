@@ -1,0 +1,9 @@
+[
+["normal","wall","normal","normal","normal","wall","normal"],
+["normal","normal","c1","wall","c2","normal","normal"],
+["wall","normal","normal","normal","normal","normal","wall"],
+["normal","wall","c3","treasure","c4","wall","normal"],
+["wall","normal","normal","normal","normal","normal","wall"],
+["normal","normal","c5","wall","c18","normal","normal"],
+["normal","wall","normal","normal","normal","wall","normal"]
+]
