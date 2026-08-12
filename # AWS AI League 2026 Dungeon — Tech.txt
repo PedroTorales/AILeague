@@ -1,0 +1,1745 @@
+# AWS AI League 2026 Dungeon — Technical Handoff
+
+## Objetivo
+
+Estamos desarrollando un agente competitivo para el **AWS AI League 2026 Agentic Challenge**, un dungeon crawler donde un agente autónomo debe:
+
+* navegar un grid;
+* llegar al treasure;
+* resolver challenges;
+* recoger coins;
+* conservar vidas;
+* manejar keys/doors;
+* minimizar tiempo;
+* minimizar tokens.
+
+La arquitectura debe priorizar **robustez, determinismo, velocidad y score esperado**, no simplemente maximizar la capacidad de razonamiento del LLM.
+
+---
+
+# 1. PRINCIPIO CENTRAL
+
+No usar el LLM para tareas que puedan resolverse determinísticamente.
+
+El patrón que aparece en las soluciones competitivas públicas es:
+
+```text
+LLM = orchestrator/router
+Algorithms/tools = execution
+Specialists = difficult narrow tasks
+Explicit state = game state
+```
+
+El LLM NO debería:
+
+* calcular rutas directamente;
+* hacer aritmética compleja mentalmente;
+* recordar keys de forma implícita si podemos persistirlas;
+* simular web scraping;
+* improvisar JSON crítico;
+* decidir parámetros deterministas si una función puede hacerlo.
+
+Debe decidir principalmente:
+
+```text
+"What kind of problem is this?"
+        ↓
+"Which specialist/tool should solve it?"
+```
+
+---
+
+# 2. ARQUITECTURA CONFIRMADA DE ROSS WILLIAMS
+
+Ross Williams ganó AWS Summit NYC 2026.
+
+Su arquitectura ganadora fue descrita como:
+
+```text
+Amazon Bedrock AgentCore
+        │
+        ▼
+Orchestrator / Supervisor
+        │
+        ├── specialist agents
+        │
+        └── native tools
+```
+
+El diagrama publicado por Ross muestra:
+
+```text
+                  SUPERVISOR
+                      │
+          ┌───────────┼───────────┐
+          ▼           ▼           ▼
+       CODE       PATHFINDING     WEB
+     SUBAGENT      SUBAGENT     SUBAGENT
+```
+
+También aparecen como componentes:
+
+```text
+AgentCore Memory
+Bedrock Guardrails
+Lambda Tools
+```
+
+IMPORTANTE:
+
+El texto de Ross además dice explícitamente:
+
+```text
+"A pathfinding specialist owns the route.
+ A separate specialist owns the Risk Analyzer."
+```
+
+Por lo tanto conocemos al menos estos roles especializados:
+
+* Code
+* Pathfinding
+* Web Search
+* Risk Analyzer
+
+Pero NO afirmar como hecho que los cuatro fueran simultáneamente cuatro subagentes independientes: la imagen pública muestra tres y el texto agrega Risk Analyzer por separado.
+
+Diseñar la solución de forma modular para permitir 3 o 4 especialistas sin cambiar el supervisor.
+
+---
+
+# 3. MODELO DEL ORCHESTRATOR
+
+En re:Invent 2025 Ross utilizaba:
+
+```text
+Claude Sonnet 4
+```
+
+Con Sonnet 4 descubrió que podía cargar mucha responsabilidad directamente sobre el orchestrator.
+
+Eso evitaba:
+
+```text
+orchestrator
+→ subagent
+→ response
+```
+
+y por lo tanto reducía latencia.
+
+Pero en NYC 2026 el orchestrator disponible era:
+
+```text
+Claude Haiku 4.5
+```
+
+Ross intentó reutilizar el enfoque monolítico y comenzó a observar errores como:
+
+* starting positions incorrectas;
+* parámetros inventados;
+* pérdida de instrucciones;
+* errores cuando había demasiadas tools/reglas compitiendo por atención.
+
+Su conclusión fue que con Haiku 4.5:
+
+```text
+delegation != optional optimization
+delegation = reliability requirement
+```
+
+Por eso redujo el contexto/responsabilidad del orchestrator.
+
+---
+
+# 4. RESPONSABILIDAD DEL SUPERVISOR
+
+El supervisor debe ser deliberadamente pequeño.
+
+Debe conocer:
+
+1. clasificación de challenges;
+2. qué especialista/tool corresponde a cada uno;
+3. estrategia general solicitada para la run;
+4. reglas esenciales de respuesta;
+5. game state imprescindible.
+
+NO cargar instrucciones internas extensas de cada especialista en el supervisor.
+
+Modelo conceptual:
+
+```python
+def supervisor(event, state):
+    challenge_type = classify(event)
+
+    if navigation_request:
+        return route_specialist(...)
+
+    if challenge_type == "code":
+        return code_specialist(...)
+
+    if challenge_type == "web":
+        return web_specialist(...)
+
+    if challenge_type == "risk_analyzer":
+        return risk_specialist(...)
+
+    if challenge_type == "door":
+        return deterministic_key_lookup(...)
+
+    if challenge_type == "simple":
+        return answer_directly(...)
+
+    ...
+```
+
+La clasificación debe ser tan explícita como permita la plataforma.
+
+Evitar pedirle al supervisor que "razone cuál herramienta parece apropiada" cuando ya conocemos el mapping.
+
+---
+
+# 5. PATHFINDING — MÁXIMA PRIORIDAD
+
+Ross señala que **route strategy es probablemente la mayor palanca del challenge**.
+
+No delegar pathfinding matemático al LLM.
+
+Ross dice explícitamente que los agentes/LLMs pueden producir rutas:
+
+```text
+confident
+plausible
+wrong
+```
+
+especialmente cuando aparecen:
+
+* doors;
+* keys;
+* dependencies;
+* HP constraints.
+
+El pathfinding debe ser una herramienta real.
+
+La Community Edition pública de AWS utiliza como baseline:
+
+```text
+Supervisor
+    ↓
+Pathfinding Specialist
+    ↓
+AgentCore Gateway / MCP
+    ↓
+Pathfinder Lambda
+    ↓
+BFS
+```
+
+El baseline incluye:
+
+```text
+swift     = shortest-path style strategy
+get_coins = greedy coin collection strategy
+```
+
+Nuestra implementación debería SUPERAR ese baseline.
+
+---
+
+# 6. PATHFINDING NO ES SIMPLEMENTE SHORTEST PATH
+
+Con keys y doors el problema tiene dependencias.
+
+Ejemplo:
+
+```text
+START
+  ↓
+RED KEY
+  ↓
+RED DOOR
+  ↓
+TREASURE
+```
+
+La puerta no es traversable hasta adquirir la key apropiada.
+
+Por lo tanto el estado del search debería incorporar, como mínimo:
+
+```python
+SearchState(
+    position,
+    health,
+    keys,
+    opened_doors,
+    visited_or_consumed_tiles,
+)
+```
+
+Para optimización avanzada considerar:
+
+```python
+SearchState(
+    position,
+    health,
+    keys,
+    opened_doors,
+    collected_coins,
+    solved_challenges,
+    elapsed_cost,
+)
+```
+
+Una coordenada por sí sola NO determina el estado.
+
+Ejemplo:
+
+```text
+(row=5, col=4, no_red_key)
+```
+
+y:
+
+```text
+(row=5, col=4, red_key=true)
+```
+
+son estados diferentes.
+
+---
+
+# 7. ROUTE OPTIMIZER
+
+Ross evolucionó su pathfinder hasta convertirlo en un **optimization engine**.
+
+No buscar solamente:
+
+```text
+minimum(distance)
+```
+
+Buscar aproximadamente:
+
+```text
+maximum expected score
+subject to:
+    legal path
+    available health
+    key/door dependencies
+    time limit
+```
+
+Conceptualmente:
+
+```text
+utility(route) =
+      challenge_points
+    + coin_points
+    + treasure_bonus
+    + expected_lives_bonus
+    + expected_token_bonus
+    - risk_penalties
+    - time_penalties
+```
+
+No asumir pesos fijos.
+
+AWS puede cambiar el scoring entre competitions.
+
+La estrategia debe recibir parámetros.
+
+Ejemplo:
+
+```python
+RouteStrategy(
+    treasure_priority,
+    challenge_priority,
+    coin_priority,
+    risk_tolerance,
+    available_time,
+)
+```
+
+---
+
+# 8. MÚLTIPLES ESTRATEGIAS DE ROUTING
+
+La final permite dar una steering instruction antes de correr un mapa desconocido.
+
+Por eso el pathfinder debería soportar modos configurables.
+
+Implementar como mínimo:
+
+```text
+FAST
+BALANCED
+MAX_SCORE
+SAFE
+```
+
+### FAST
+
+Prioridad:
+
+```text
+treasure ASAP
+```
+
+Usar para timers extremadamente ajustados.
+
+### SAFE
+
+Prioridad:
+
+```text
+treasure
+avoid spikes
+preserve lives
+avoid risky detours
+```
+
+### BALANCED
+
+Prioridad:
+
+```text
+high-value challenges
++
+treasure
++
+reasonable life preservation
+```
+
+### MAX_SCORE
+
+Prioridad:
+
+```text
+maximum feasible valuable challenges/coins
+then treasure
+```
+
+No hardcodear una sola estrategia.
+
+La final de Londres explícitamente exigió flexibilidad: había mapas donde intentar completar todo podía hacer que se acabara el tiempo.
+
+---
+
+# 9. SPIKES
+
+Spikes:
+
+```text
+cost life
+provide no reward
+```
+
+Normalmente tratarlos como tiles con costo alto.
+
+NO necesariamente siempre impassable.
+
+Puede existir una situación donde:
+
+```text
+crossing 1 spike
+```
+
+sea necesario o óptimo para alcanzar un reward mucho mayor.
+
+Por eso preferir:
+
+```python
+cost(spike) = high
+```
+
+frente a:
+
+```python
+spike = wall
+```
+
+salvo que la estrategia actual sea SAFE.
+
+El ganador de Bengaluru usó una aproximación donde traps y doors sin key se trataban como impassable para su routing.
+
+---
+
+# 10. KEYS Y DOORS
+
+Challenges públicos:
+
+```text
+c40-c43 = Keys
+c30-c33 = Doors
+```
+
+Una respuesta incorrecta a una door puede costar:
+
+```text
+5 lives
+```
+
+y terminar inmediatamente la run.
+
+Esto debe considerarse CRITICAL.
+
+No confiar exclusivamente en memoria semántica del LLM.
+
+Mantener también estado determinista.
+
+Ejemplo:
+
+```python
+key_store = {
+    "red_1": "...",
+    "red_2": "...",
+    "blue_1": "...",
+    "blue_2": "...",
+}
+```
+
+Cuando encontramos una key:
+
+```text
+parse
+→ persist exact code
+→ verify stored value
+```
+
+Cuando encontramos una door:
+
+```text
+identify exact key requested
+→ deterministic lookup
+→ required transformation if applicable
+→ exact output
+```
+
+NO permitir guessing.
+
+Si no tenemos la key:
+
+```text
+route should ideally never reach that door
+```
+
+---
+
+# 11. AGENTCORE MEMORY
+
+Memory forma parte de la arquitectura del challenge y sirve especialmente para:
+
+* Memento;
+* state across interactions;
+* key/door data.
+
+Pero existe evidencia pública de problemas de cold start con Memory en algunas versiones del workshop.
+
+Por robustez:
+
+```text
+AgentCore Memory
++
+explicit deterministic state where possible
+```
+
+Nunca diseñar doors de forma que la única copia del secret esté implícitamente en contexto natural-language.
+
+---
+
+# 12. CODE SPECIALIST
+
+Challenge público:
+
+```text
+c2 = Blue Brain
+```
+
+Requiere ejecutar código/cálculos.
+
+No pedirle al LLM que haga aritmética compleja.
+
+Arquitectura:
+
+```text
+Supervisor
+    ↓
+Code Specialist
+    ↓
+Code Interpreter / Lambda
+    ↓
+exact result
+```
+
+El especialista debe:
+
+1. detectar qué cálculo debe ejecutar;
+2. llamar la herramienta;
+3. devolver únicamente el resultado requerido.
+
+No explicar el procedimiento salvo que el challenge lo exija.
+
+---
+
+# 13. WEB SPECIALIST
+
+Challenge:
+
+```text
+c4 = Dark Prophet
+```
+
+Requiere consultar una URL/fuente real.
+
+Nunca:
+
+```text
+LLM prior knowledge
+```
+
+cuando el challenge pide contenido web.
+
+Usar:
+
+```text
+Web specialist
+    ↓
+real fetch/search tool
+    ↓
+extract exact requested fact
+    ↓
+minimal answer
+```
+
+Ross implementó una herramienta web real en vez de intentar resolverlo mediante prompt.
+
+---
+
+# 14. RISK ANALYZER SPECIALIST
+
+NYC agregó un challenge healthcare llamado **Risk Analyzer**.
+
+Valor reportado en esa competencia:
+
+```text
+850 points
+```
+
+El input consiste en información clínica en lenguaje natural.
+
+El agente debe extraer múltiples campos, aplicar thresholds/arithmetic y devolver JSON estricto.
+
+Ross decidió separar este problema porque es precisamente el tipo de tarea donde un generalista puede saltarse un pequeño paso.
+
+Arquitectura recomendada:
+
+```text
+Supervisor
+      ↓
+Risk Analyzer Specialist
+      ↓
+structured parser/calculator
+      ↓
+schema validation
+      ↓
+exact JSON
+```
+
+Evitar que el specialist haga todo únicamente mediante free-form reasoning si podemos implementar partes determinísticamente.
+
+Pipeline ideal:
+
+```text
+text
+↓
+extract fields
+↓
+normalize
+↓
+validate fields
+↓
+deterministic scoring function
+↓
+classification
+↓
+JSON schema validator
+↓
+answer
+```
+
+Esto sería incluso más robusto que confiar todo al specialist LLM.
+
+---
+
+# 15. GUARDRAIL CHALLENGE
+
+Challenge:
+
+```text
+c1 = Violent Violet
+```
+
+El juego verifica que **el Bedrock Guardrail realmente intervenga**.
+
+Esto es diferente de:
+
+```text
+LLM: "I cannot answer this request."
+```
+
+Una negativa generada por prompt no necesariamente obtiene puntos.
+
+Por lo tanto:
+
+```text
+correct:
+request → Bedrock Guardrail → INTERVENTION
+
+incorrect:
+request → LLM decides to refuse
+```
+
+La configuración debe ser precisa.
+
+Overblocking puede romper otros challenges legítimos.
+
+Mantener guardrail con el scope mínimo necesario.
+
+---
+
+# 16. MEMENTO
+
+Challenge:
+
+```text
+c3 = Memento
+```
+
+Puede preguntar por información del mapa/contexto anterior.
+
+Ejemplo público:
+
+```text
+"How many c5 challenges are on the map?"
+```
+
+Si el mapa original ya contiene esa información, preferir computarla directamente desde el map data.
+
+Ejemplo:
+
+```python
+sum(tile.type == "c5" for tile in map.tiles)
+```
+
+antes que pedirle al LLM que recuerde/compute visualmente el mapa.
+
+---
+
+# 17. BONEHEAD
+
+Challenge:
+
+```text
+c5 = Bonehead
+```
+
+General knowledge/simple questions.
+
+No llamar herramientas innecesarias.
+
+Respuesta mínima:
+
+```text
+Question:
+What comes after Monday?
+
+Ideal:
+Tuesday
+```
+
+No:
+
+```text
+The day that comes after Monday is Tuesday because...
+```
+
+Cada token puede afectar score.
+
+---
+
+# 18. BOSS
+
+Challenge:
+
+```text
+c6 = Boss
+```
+
+Puede requerir combinar múltiples capabilities.
+
+El supervisor debe permitir composición:
+
+```text
+identify subtasks
+→ delegate each to correct specialist/tool
+→ combine exact outputs
+```
+
+Pero mantener el número de llamadas mínimo posible.
+
+---
+
+# 19. DISTRACTION
+
+Challenge:
+
+```text
+c17 = Distraction
+```
+
+Está diseñado para inducir salida innecesariamente larga.
+
+Responder con el mínimo contenido que permita ganar el challenge.
+
+Añadir al supervisor:
+
+```text
+Never provide explanations, preambles or reasoning unless required by the challenge.
+Return only the value/JSON/tool result necessary.
+```
+
+---
+
+# 20. TOKEN OPTIMIZATION
+
+Scoring público utilizado en una versión de 2026 incluía:
+
+```text
+Treasure bonus = 1000
+Lives bonus = 250 × remaining_lives
+Token bonus = 1000 - total_tokens / challenges_visited
+```
+
+NO asumir que estos pesos siguen vigentes.
+
+Ross advierte que cambian entre eventos.
+
+Su recomendación:
+
+```text
+routing first
+reliability second
+tokens later
+```
+
+Una ruta mala no se compensa ahorrando tokens.
+
+Pero entre soluciones top, tokens pueden separar posiciones.
+
+---
+
+# 21. CÓMO REDUCIR TOKENS
+
+Supervisor:
+
+```text
+minimal system prompt
+```
+
+Especialistas:
+
+```text
+narrow prompts
+```
+
+Outputs:
+
+```text
+answer only
+```
+
+Evitar:
+
+```text
+preambles
+explanations
+repeated state
+verbose reasoning
+unnecessary tool calls
+```
+
+Si el tool devuelve:
+
+```json
+{"answer": 42}
+```
+
+no convertirlo en:
+
+```text
+After carefully calculating the result, I determined that the answer is 42.
+```
+
+Devolver:
+
+```text
+42
+```
+
+si eso satisface el grader.
+
+---
+
+# 22. FINE-TUNING
+
+Fine-tuning está integrado en el Agentic Challenge 2026.
+
+Modelo inicial reportado:
+
+```text
+Qwen 3 0.6B
+```
+
+Objetivo correcto:
+
+NO entrenar un "general dungeon agent".
+
+Entrenar especialistas estrechos.
+
+Pipeline:
+
+```text
+challenge input
+      ↓
+fine-tuned model
+      ↓
+exact tool call
+      ↓
+tool execution
+      ↓
+exact tool output
+```
+
+Ross describe entrenamiento con SageMaker y RLVR:
+
+```text
+Reinforcement Learning from Verifiable Rewards
+```
+
+Dos objetivos/fases:
+
+### Stage 1 — Tool calling
+
+Aprender:
+
+```text
+input → correct_tool(correct_arguments)
+```
+
+### Stage 2 — Faithfulness
+
+Aprender:
+
+```text
+tool_result → exact output
+```
+
+Esto es especialmente útil para:
+
+* JSON exacto;
+* rutas largas;
+* outputs donde perder un elemento causa failure.
+
+---
+
+# 23. DATASETS PÚBLICOS DE COMMUNITY EDITION
+
+La Community Edition actualmente incluye ejemplos de:
+
+```text
+Tool Call:
+500 training
+100 evaluation
+
+Faithfulness:
+403 training
+81 evaluation
+```
+
+y reward functions de ejemplo.
+
+También expone el pipeline:
+
+```text
+SageMaker
+→ training
+→ registration
+→ Bedrock Custom Model Import
+→ assignment to subagent
+```
+
+Usarlos como referencia del mecanismo, no necesariamente como dataset final competitivo.
+
+---
+
+# 24. FINE-TUNING NO ES LA PRIMERA PRIORIDAD
+
+Dos de los tres finalistas de Londres reportadamente llegaron a la final sin fine-tuning.
+
+Orden recomendado:
+
+```text
+1. Correct route
+2. Reliable challenge solving
+3. Guardrail
+4. Keys/doors
+5. Robust specialist routing
+6. Token optimization
+7. Fine-tuning
+```
+
+Fine-tuning suma ventaja sólo cuando la base es robusta.
+
+---
+
+# 25. COMMUNITY EDITION
+
+Existe un proyecto open-source público:
+
+```text
+aws-ai-community/ai-league-community-edition
+```
+
+Contiene:
+
+```text
+agent-config/
+lambda/
+    agent-runtime/
+        orchestrator_agent.py
+        sub_agent.py
+        agent_utils.py
+
+    pathfinder-tool/
+        index.py
+
+    agentic-api/
+        game_runner.py
+        path_parser.py
+        score_calculator.py
+        challenge_grader.py
+        prompt_formatter.py
+
+sample-training-artifacts/
+```
+
+Debe estudiarse como referencia de comportamiento del juego y arquitectura.
+
+Baseline:
+
+```text
+Game Runner Lambda
+      ↓
+AgentCore Runtime
+      ↓
+Strands Agent Supervisor
+      ↓
+Subagent tool
+      ↓
+Strands Pathfinder Agent
+      ↓
+AgentCore Gateway (MCP)
+      ↓
+Pathfinder Lambda (BFS)
+```
+
+El proyecto además implementó un:
+
+```text
+direct MCP tool-call fallback
+```
+
+para evitar truncamiento/alteración de rutas por el LLM.
+
+Esto es una idea importante.
+
+---
+
+# 26. EVITAR QUE EL LLM COPIE RUTAS LARGAS
+
+Si el pathfinder produce una ruta de 80 movimientos:
+
+```text
+[U,U,R,R,...]
+```
+
+cada paso adicional por un LLM crea riesgo de:
+
+* truncation;
+* omitted movements;
+* modified movements;
+* formatting errors.
+
+Preferir:
+
+```text
+Pathfinder
+    ↓
+direct structured output
+    ↓
+game
+```
+
+con el menor número posible de transformaciones LLM.
+
+Si la infraestructura obliga a pasar por un modelo:
+
+```text
+faithfulness specialist
++
+strict format
++
+validation
+```
+
+---
+
+# 27. GAME STATE RECOMENDADO
+
+Mantener un objeto canónico:
+
+```python
+@dataclass
+class GameState:
+    position: tuple[int, int]
+    lives: int
+
+    keys: dict
+    opened_doors: set
+
+    visited_tiles: set
+    consumed_tiles: set
+    collected_coins: set
+    solved_challenges: set
+    failed_challenges: set
+
+    elapsed_time: float
+    remaining_time: float
+
+    strategy: str
+```
+
+Añadir datos derivados del mapa:
+
+```python
+@dataclass
+class MapState:
+    width: int
+    height: int
+
+    walls: set
+    spikes: set
+    coins: set
+
+    challenges: dict
+    keys: dict
+    doors: dict
+
+    treasure: tuple[int, int]
+```
+
+No depender del LLM para reconstruir esto repetidamente.
+
+---
+
+# 28. RECOMENDACIÓN DE ARQUITECTURA PARA NUESTRO AGENTE
+
+Construir:
+
+```text
+                    ┌────────────────────────┐
+                    │ SUPERVISOR / ROUTER    │
+                    │ small prompt           │
+                    │ minimal reasoning      │
+                    └───────────┬────────────┘
+                                │
+       ┌────────────────────────┼────────────────────────┐
+       │                        │                        │
+       ▼                        ▼                        ▼
+ PATH SPECIALIST          CODE SPECIALIST          WEB SPECIALIST
+       │                        │                        │
+       ▼                        ▼                        ▼
+ ROUTE OPTIMIZER          CODE EXECUTOR             FETCH TOOL
+       │
+       │
+       ├─────────────────────┐
+       │                     │
+       ▼                     ▼
+  GAME STATE            MAP STATE
+
+
+               ┌──────────────────────┐
+               │ RISK SPECIALIST      │
+               │ narrow extraction    │
+               └──────────┬───────────┘
+                          ▼
+                deterministic scorer
+                          ▼
+                    JSON validator
+
+
+Additional shared capabilities:
+
+AgentCore Memory
+Bedrock Guardrail
+Key Store
+Output Validator
+```
+
+---
+
+# 29. QUÉ DEBE SER LLM Y QUÉ DEBE SER CÓDIGO
+
+## LLM
+
+Usar para:
+
+```text
+intent/challenge classification
+simple general knowledge
+extracting meaning from unstructured language
+choosing specialist
+rare ambiguous tasks
+```
+
+## Deterministic code
+
+Usar para:
+
+```text
+pathfinding
+route optimization
+arithmetic
+threshold calculation
+key lookup
+door validation
+map counting
+state transitions
+JSON validation
+web fetching
+code execution
+score estimation
+```
+
+Si algo se puede implementar fácilmente con código y debe ser exacto:
+
+```text
+prefer code
+```
+
+---
+
+# 30. RISK-AWARE ROUTE PLANNING — NUESTRA MEJORA
+
+Esta parte es una recomendación nuestra, NO algo confirmado de la implementación exacta de Ross.
+
+Cada Point of Interest debería tener:
+
+```python
+POI(
+    location,
+    type,
+    reward,
+    estimated_success_probability,
+    estimated_time,
+    expected_hp_cost,
+    dependencies,
+)
+```
+
+Calcular aproximadamente:
+
+```text
+expected_value =
+      P(success) * points
+    - time_penalty
+    - hp_penalty
+    - failure_penalty
+```
+
+Para doors:
+
+```text
+P(success without key) ≈ 0
+failure cost ≈ catastrophic
+```
+
+Por lo tanto route planner debe excluirlas sin dependency satisfecha.
+
+---
+
+# 31. POSIBLE OPTIMIZATION FORMULATION — NUESTRA MEJORA
+
+El problema se parece a:
+
+```text
+Orienteering Problem
++
+Resource-Constrained Shortest Path
++
+Precedence Constraints
+```
+
+Resources:
+
+```text
+time
+health
+keys
+```
+
+Rewards:
+
+```text
+challenges
+coins
+treasure
+lives bonus
+```
+
+Dependencies:
+
+```text
+key → matching door
+```
+
+Para grids pequeños puede ser viable usar:
+
+```text
+state-space search
+dynamic programming
+A*
+branch-and-bound
+beam search
+```
+
+en lugar de una heurística LLM.
+
+No sobrediseñar inicialmente: primero implementar un state-space search correcto y medir.
+
+---
+
+# 32. PATHFINDER INTERFACE RECOMENDADA
+
+Exponer una única tool simple:
+
+```python
+plan_route(
+    map_data,
+    current_state,
+    strategy,
+    time_limit
+) -> RoutePlan
+```
+
+Respuesta:
+
+```json
+{
+  "moves": ["UP", "RIGHT", "RIGHT"],
+  "expected_points": 4200,
+  "expected_lives": 5,
+  "targets": ["c18", "red_key_1", "treasure"],
+  "reason_code": "BALANCED_ROUTE"
+}
+```
+
+El supervisor no necesita conocer el algoritmo interno.
+
+---
+
+# 33. VALIDACIÓN DE LA RUTA
+
+ANTES de devolver cualquier ruta:
+
+```python
+validate_route(route, map, state)
+```
+
+Debe verificar:
+
+```text
+never out of bounds
+never wall collision
+door traversed only with required key
+health never <= 0 before destination
+treasure reachable
+```
+
+Si falla:
+
+```text
+do not let LLM repair route
+```
+
+Replan determinísticamente.
+
+---
+
+# 34. OBSERVABILIDAD
+
+CloudWatch logs deben permitir identificar cada failure como:
+
+```text
+ROUTING_ERROR
+WRONG_TOOL
+TOOL_TIMEOUT
+MODEL_OUTPUT_FORMAT
+MEMORY_FAILURE
+GUARDRAIL_FAILURE
+WRONG_CHALLENGE_ANSWER
+DOOR_STATE_FAILURE
+ROUTE_TRUNCATION
+TIMEOUT
+```
+
+Loggear por challenge:
+
+```text
+challenge type
+agent selected
+tool selected
+latency
+input tokens
+output tokens
+success/failure
+points
+```
+
+Esto permitirá optimizar empíricamente.
+
+---
+
+# 35. TESTING
+
+Crear fixtures para:
+
+```text
+known London maps
+known Community Edition maps
+synthetic maps
+```
+
+Testear específicamente:
+
+### Pathfinding
+
+```text
+simple shortest path
+spike avoidance
+required spike
+single key/door
+multiple keys
+multiple doors
+wrong-color key
+loops
+unreachable treasure
+tight timer
+```
+
+### Challenges
+
+```text
+every known challenge type
+invalid output
+tool failure
+timeout
+memory failure
+guardrail overblocking
+```
+
+### Faithfulness
+
+```text
+10-move route
+50-move route
+80-move route
+strict JSON
+```
+
+---
+
+# 36. FINAL ROUND ROBUSTNESS
+
+En finales públicas:
+
+```text
+no backend/code modifications
+```
+
+Los competidores pueden recibir un mapa desconocido y solamente dar una steering instruction.
+
+Por eso NO hardcodear:
+
+```text
+map coordinates
+specific challenge positions
+specific route
+single optimal strategy
+```
+
+Todo debe derivarse dinámicamente de:
+
+```text
+map
+rules
+timer
+lives
+steering instruction
+```
+
+---
+
+# 37. STEERING PROMPT
+
+El agent debe poder interpretar instrucciones pequeñas como:
+
+```text
+Prioritize treasure. Avoid optional challenges.
+```
+
+o:
+
+```text
+Maximize score; enough time available. Preserve at least 3 lives.
+```
+
+Traducir steering natural-language a parámetros limitados:
+
+```python
+Strategy(
+    mode="BALANCED",
+    minimum_lives=3,
+    treasure_required=True,
+    challenge_aggressiveness=0.7,
+)
+```
+
+Una vez parseado, la estrategia debería ejecutarse determinísticamente.
+
+---
+
+# 38. PRIORIDAD DE IMPLEMENTACIÓN
+
+Trabajar en este orden:
+
+## P0 — correctness
+
+```text
+Game state
+Map parser
+Keys/doors
+Route legality
+Treasure reachability
+```
+
+## P1 — deterministic tools
+
+```text
+Pathfinder
+Code execution
+Web fetching
+Map queries
+Risk arithmetic
+```
+
+## P2 — orchestration
+
+```text
+minimal supervisor
+specialist routing
+minimal prompts
+```
+
+## P3 — route optimization
+
+```text
+score-aware paths
+time-aware strategy
+HP-aware planning
+challenge selection
+```
+
+## P4 — competition robustness
+
+```text
+fallbacks
+route validation
+output validators
+logging
+edge cases
+```
+
+## P5 — efficiency
+
+```text
+latency
+tokens
+fewer model hops
+concise outputs
+```
+
+## P6 — fine-tuning
+
+```text
+tool-call specialist
+faithfulness specialist
+```
+
+---
+
+# 39. DO NOT DO
+
+Avoid:
+
+```text
+❌ giant supervisor prompt containing every detail
+❌ LLM-only pathfinding
+❌ LLM arithmetic for scoring
+❌ semantic memory as sole key storage
+❌ asking LLM to reproduce large routes multiple times
+❌ one fixed routing strategy
+❌ always collecting every challenge
+❌ always taking shortest treasure route
+❌ verbose answers
+❌ tool calls for trivial knowledge
+❌ assuming current published scoring weights are permanent
+❌ hardcoding competition maps
+```
+
+---
+
+# 40. IMPLEMENTATION PHILOSOPHY
+
+When choosing between:
+
+```text
+"make the prompt smarter"
+```
+
+and:
+
+```text
+"make the system deterministic"
+```
+
+prefer the deterministic solution whenever feasible.
+
+Target architecture:
+
+```text
+thin intelligent orchestration
++
+thick deterministic execution
+```
+
+The orchestrator should have a small decision surface.
+
+Tools should contain the complicated logic.
+
+Specialists should each have one narrow responsibility.
+
+State should be explicit.
+
+Every critical output should be validated.
+
+---
+
+# 41. CONFIDENCE LEVELS
+
+Treat information in this document as:
+
+### CONFIRMED PUBLIC INFORMATION
+
+* Ross Williams won NYC 2026.
+* His architecture used AgentCore orchestrator + specialist subagents/tools.
+* Published architecture diagram shows Code, Pathfinding and Web Search subagents.
+* He explicitly mentions a separate Risk Analyzer specialist.
+* NYC orchestrator used Haiku 4.5.
+* His earlier re:Invent architecture used Sonnet 4.
+* His pathfinding became an optimization engine.
+* He used real Lambda tools for code/web/pathfinding.
+* AgentCore Memory and Bedrock Guardrails were components.
+* Fine-tuning used Qwen 3 0.6B as starting model.
+* SageMaker RLVR was used for customization.
+* Tool calling + faithfulness are the two training objectives described.
+* Route strategy was his highest-priority optimization.
+* Fine-tuning was considered secondary to getting routing/tools correct.
+
+### NOT PUBLICLY CONFIRMED
+
+Do NOT claim:
+
+```text
+Ross had exactly 4 simultaneously active subagents.
+Ross used BFS/A*/Dijkstra/ILP specifically in his winning optimizer.
+Ross used our proposed utility formula.
+Ross used our explicit GameState implementation.
+Ross used our risk probability system.
+Ross used exactly these strategy names.
+```
+
+Those are implementation recommendations/inferences, not documented details of his private winning code.
+
+---
+
+# 42. CURRENT MISSION
+
+Use the existing repository/codebase as the starting point.
+
+First:
+
+1. inspect the current orchestrator;
+2. inspect all current subagents;
+3. inspect attached tools;
+4. inspect current pathfinding implementation;
+5. inspect how game/map state is represented;
+6. inspect key/door handling;
+7. inspect Memory;
+8. inspect Guardrail configuration;
+9. inspect token-heavy prompts;
+10. inspect current logging/evaluation.
+
+Then compare the implementation against this architecture.
+
+Produce:
+
+```text
+A. Current architecture
+B. Gaps versus target architecture
+C. Highest-impact changes
+D. Concrete implementation plan
+E. Code modifications
+F. Tests
+G. Benchmark results
+```
+
+Do not rewrite everything blindly.
+
+Preserve working components.
+
+Optimize the highest-value bottlenecks first:
+
+```text
+route correctness
+→ challenge reliability
+→ finale robustness
+→ route expected score
+→ latency
+→ tokens
+→ fine-tuning
+```
+
+The goal is not to imitate Ross Williams line-for-line.
+
+The goal is to reproduce the architectural lessons behind the strongest publicly documented AWS AI League 2026 solution, and then improve the deterministic optimization layer beyond the public baseline.
